@@ -127,7 +127,12 @@ export function render(cells: Cell[]): string {
   const grid: string[][] = Array.from({ length: maxY + 1 }, () =>
     Array<string>(maxX + 1).fill(" "),
   );
+  const seenCoordinates = new Set<string>();
   for (const { x, y, char } of cells) {
+    const key = `${x},${y}`;
+    if (!seenCoordinates.add(key)) {
+      throw new Error(`Duplicate coordinate detected: (${x},${y})`);
+    }
     grid[y][x] = char;
   }
 
