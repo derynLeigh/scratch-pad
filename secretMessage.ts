@@ -338,6 +338,59 @@ export function render(cells: readonly Cell[]): string {
 }
 
 /**
+ * Describe an error and its whole chain of causes on one line.
+ *
+ * Node's fetch reports every network failure as a generic "fetch failed"
+ * error with the real reason (e.g. "getaddrinfo ENOTFOUND ...") one or more
+ * levels down, so printing only the top message hides it.
+ */
+export function describeError(error: unknown): string {
+  const parts: string[] = [];
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+
+  // Cap the depth and track visited errors so a cyclic chain can't loop.
+  while (current !== undefined && !seen.has(current) && parts.length < 10) {
+    seen.add(current);
+
+    const text = errorText(current);
+    if (text && parts.at(-1) !== text) {
+      parts.push(text);
+    }
+
+    current = current instanceof Error ? current.cause : undefined;
+  }
+
+  return parts.join(": ") || "Unknown error";
+}
+
+function errorText(error: unknown): string {
+  if (!(error instanceof Error)) {
+    if (typeof error === "object" && error !== null) {
+      try {
+        return JSON.stringify(error);
+      } catch {
+        // Fall through, e.g. for circular objects.
+      }
+    }
+    return String(error);
+  }
+
+  if (error.message) {
+    return error.message;
+  }
+
+  // Some connection failures (e.g. ECONNREFUSED when both IPv4 and IPv6
+  // are tried) are an AggregateError with an empty message.
+  if (error instanceof AggregateError && error.errors.length > 0) {
+    return error.errors.map(errorText).join("; ");
+  }
+
+  const code = (error as { code?: unknown }).code;
+  return typeof code === "string" ? code : error.name;
+}
+
+/**
  * CLI entry point.
  */
 const isMain =
@@ -347,14 +400,8 @@ const isMain =
 if (isMain) {
   printSecretMessage(process.argv[2] ?? DEFAULT_URL)
     .catch((error: unknown) => {
-      if (error instanceof Error) {
-        // Include the underlying reason (e.g. DNS failure, timeout).
-        const cause =
-          error.cause instanceof Error ? `: ${error.cause.message}` : "";
-        console.error(error.message + cause);
-      } else {
-        console.error(error);
-      }
+      // Include the underlying reason (e.g. DNS failure, timeout).
+      console.error(describeError(error));
       process.exitCode = 1;
     });
 }
