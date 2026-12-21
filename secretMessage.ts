@@ -1,157 +1,348 @@
 /**
  * Secret Message decoder.
- *
- * Fetches a published Google Doc containing a table of
- * (x-coordinate, Character, y-coordinate) rows, rebuilds the character grid
- * and prints it. (0, 0) is the bottom-left corner: x grows to the right and
- * y grows upwards, so rows are printed from the highest y down to 0.
- *
- * Run (Node 22.18+ / 24+, no dependencies):
+ * Run (Node 22.18+ / 24+; no runtime dependencies):
  *   node secretMessage.ts "<published Google Doc URL>"
+ * Type-check with `npm run typecheck` (needs the dev dependencies).
  */
 
 import { pathToFileURL } from "node:url";
 
-interface Cell {
-  x: bigint;
-  y: bigint;
+export interface Cell {
+  x: number;
+  y: number;
   char: string;
 }
 
 const DEFAULT_URL =
   "https://docs.google.com/document/d/e/2PACX-1vTMOmshQe8YvaRXi6gEPKKlsC6UpFJSMAk4mQjLm_u1gmHdVVTaeh7nBNFBRlui0sTZ-snGwZM4DBCT/pub";
 
-export async function printSecretMessage(url: string): Promise<void> {
+const FETCH_TIMEOUT_MS = 15_000;
+
+/**
+ * Fetch, decode and print a secret message.
+ * Coordinates start at the bottom-left corner.
+ */
+export async function printSecretMessage(
+  url: string = DEFAULT_URL,
+): Promise<void> {
   const html = await fetchDocument(url);
   const cells = parseCells(html);
+
   console.log(render(cells));
 }
 
+/**
+ * Fetch a published Google Doc.
+ */
 async function fetchDocument(url: string): Promise<string> {
-  const response = await fetch(url);
-  if (!response.ok) {
-    throw new Error(`Failed to fetch document: HTTP ${response.status}`);
+  const parsedUrl = new URL(url);
+
+  if (
+    parsedUrl.protocol !== "https:" ||
+    parsedUrl.hostname !== "docs.google.com"
+  ) {
+    throw new Error("Expected an HTTPS Google Docs URL");
   }
+
+  let response: Response;
+
+  try {
+    response = await fetch(parsedUrl, {
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      headers: {
+        Accept: "text/html",
+      },
+    });
+  } catch (error) {
+    throw new Error("Unable to fetch Google Doc", {
+      cause: error,
+    });
+  }
+
+  if (!response.ok) {
+    throw new Error(
+      `Document request failed: HTTP ${response.status}`,
+    );
+  }
+
   return response.text();
 }
 
-// ---------------------------------------------------------------------------
-// Step 2: Parse
-// ---------------------------------------------------------------------------
-export function parseCells(html: string): Cell[] {
-  const rows = [...html.matchAll(/<tr[^>]*>(.*?)<\/tr>/gis)]
-    .map(([, rowHtml]) =>
-      [...rowHtml.matchAll(/<t[dh][^>]*>(.*?)<\/t[dh]>/gis)].map(([, c]) =>
-        cleanCellText(c),
-      ),
-    )
-    .filter((row) => row.length > 0);
-
-  if (rows.length === 0) {
-    throw new Error("No table found in document");
-  }
-
-  // Locate columns by header name so column order doesn't matter.
-  const [header, ...data] = rows;
-  const col = (name: string): number => {
-    const i = header.findIndex((h) => h.toLowerCase() === name);
-    if (i === -1) throw new Error(`Missing column '${name}' in header`);
-    return i;
-  };
-  const xCol = col("x-coordinate");
-  const yCol = col("y-coordinate");
-  const charCol = col("character");
-
-  return data.map((row) => {
-    if (!row[xCol] || !row[yCol]) {
-      throw new Error(`Invalid coordinates in row: ${JSON.stringify(row)}`);
-    }
-    const x = parseCoordinate(row[xCol], row);
-    const y = parseCoordinate(row[yCol], row);
-    return { x, y, char: row[charCol] || " " };
-  });
-}
-
-function parseCoordinate(raw: string, row: string[]): bigint {
-  if (!/^\d+$/.test(raw)) {
-    throw new Error(`Invalid coordinates in row: ${JSON.stringify(row)}`);
-  }
-  return BigInt(raw);
-}
-
-/** Strips HTML tags, decodes entities and trims whitespace. */
-function cleanCellText(cellHtml: string): string {
-  return decodeEntities(cellHtml.replace(/<[^>]+>/g, "")).trim();
-}
-
+/**
+ * Decode HTML entities used in document tables.
+ */
 function decodeEntities(text: string): string {
   const named: Record<string, string> = {
-    nbsp: " ",
+    amp: "&",
     lt: "<",
     gt: ">",
     quot: '"',
     apos: "'",
-    amp: "&",
+    nbsp: " ",
   };
+
   return text.replace(
     /&(#x[0-9a-f]+|#\d+|[a-z]+);/gi,
     (match, entity: string) => {
-      if (entity[0] === "#") {
-        const hex = entity[1].toLowerCase() === "x";
-        return String.fromCodePoint(
-          parseInt(entity.slice(hex ? 2 : 1), hex ? 16 : 10),
-        );
+      if (!entity.startsWith("#")) {
+        return named[entity.toLowerCase()] ?? match;
       }
-      return named[entity.toLowerCase()] ?? match;
+
+      const hex = entity[1]?.toLowerCase() === "x";
+      const value = Number.parseInt(
+        entity.slice(hex ? 2 : 1),
+        hex ? 16 : 10,
+      );
+
+      if (
+        !Number.isInteger(value) ||
+        value < 0 ||
+        value > 0x10ffff ||
+        (value >= 0xd800 && value <= 0xdfff)
+      ) {
+        return match;
+      }
+
+      return String.fromCodePoint(value);
     },
   );
 }
 
-// ---------------------------------------------------------------------------
-// Step 3: Render
-// ---------------------------------------------------------------------------
-export function render(cells: Cell[]): string {
+/**
+ * Extract text from a table cell: strip tags (including <br>, which must
+ * never put a line break into the grid), decode entities and trim
+ * surrounding whitespace.
+ */
+function cleanCellText(html: string): string {
+  return decodeEntities(html.replace(/<[^>]*>/g, "")).trim();
+}
+
+/**
+ * Extract table rows while preserving cell order.
+ *
+ * Suitable for the predictable HTML generated by
+ * published Google Docs.
+ */
+function extractRows(tableHtml: string): string[][] {
+  const rows: string[][] = [];
+
+  for (const match of tableHtml.matchAll(
+    /<tr\b[^>]*>([\s\S]*?)<\/tr\s*>/gi,
+  )) {
+    const rowHtml = match[1];
+
+    const cells = [
+      ...rowHtml.matchAll(
+        /<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]\s*>/gi,
+      ),
+    ].map((cell) => cleanCellText(cell[1]));
+
+    if (cells.length > 0) {
+      rows.push(cells);
+    }
+  }
+
+  return rows;
+}
+
+/**
+ * Parse coordinate data from the document.
+ */
+export function parseCells(html: string): Cell[] {
+  const requiredHeaders = [
+    "x-coordinate",
+    "character",
+    "y-coordinate",
+  ];
+
+  for (const table of html.matchAll(
+    /<table\b[^>]*>([\s\S]*?)<\/table\s*>/gi,
+  )) {
+    const rows = extractRows(table[1]);
+
+    if (rows.length === 0) continue;
+
+    const headerIndex = rows.findIndex((row) => {
+      const names = row.map((value) =>
+        value.trim().toLowerCase(),
+      );
+
+      return requiredHeaders.every((name) =>
+        names.includes(name),
+      );
+    });
+
+    if (headerIndex === -1) continue;
+
+    const headers = rows[headerIndex].map((value) =>
+      value.trim().toLowerCase(),
+    );
+
+    const xCol = headers.indexOf("x-coordinate");
+    const yCol = headers.indexOf("y-coordinate");
+    const charCol = headers.indexOf("character");
+
+    const result: Cell[] = [];
+
+    for (
+      let i = headerIndex + 1;
+      i < rows.length;
+      i++
+    ) {
+      const row = rows[i];
+
+      if (row.every((value) => !value.trim())) {
+        continue;
+      }
+
+      const x = parseCoordinate(row[xCol], i + 1, "x");
+      const y = parseCoordinate(row[yCol], i + 1, "y");
+
+      // An empty cell (or one holding only whitespace, such as &nbsp;)
+      // means the character is a space.
+      const char = row[charCol] || " ";
+
+      if (!isSingleCharacter(char)) {
+        throw new Error(
+          `Invalid character at table row ${i + 1}: ${JSON.stringify(char)}`,
+        );
+      }
+
+      result.push({ x, y, char });
+    }
+
+    return result;
+  }
+
+  throw new Error(
+    "No table with the required coordinate headers was found",
+  );
+}
+
+/**
+ * Validate a non-negative integer coordinate.
+ */
+function parseCoordinate(
+  raw: string | undefined,
+  rowNumber: number,
+  axis: string,
+): number {
+  const value = raw?.trim();
+  const n = value && /^\d+$/.test(value) ? Number(value) : NaN;
+
+  if (!Number.isSafeInteger(n)) {
+    throw new Error(
+      `Invalid ${axis}-coordinate at table row ${rowNumber}: ${JSON.stringify(raw)}`,
+    );
+  }
+
+  return n;
+}
+
+/**
+ * True if the string is exactly one Unicode code point and not a line
+ * break, which would split a grid row in two.
+ */
+function isSingleCharacter(char: string): boolean {
+  return [...char].length === 1 && char !== "\n" && char !== "\r";
+}
+
+/**
+ * Render cells into a rectangular character grid.
+ *
+ * The origin (0, 0) is bottom-left.
+ * Output proceeds from maximum Y down to zero.
+ */
+export function render(cells: readonly Cell[]): string {
   if (cells.length === 0) return "";
 
-  let maxX = 0n;
-  let maxY = 0n;
-  const rows = new Map<bigint, Map<bigint, string>>();
-  const seenCoordinates = new Set<string>();
+  // Rows are stored sparsely; only the printed output is dense, so there is
+  // no fixed upper limit on the grid size.
+  const rows = new Map<number, Map<number, string>>();
 
+  let maxX = 0;
+  let maxY = 0;
+
+  // render is exported, so it validates cells that did not come from
+  // parseCells.
   for (const { x, y, char } of cells) {
-    const key = `${x},${y}`;
-    if (seenCoordinates.has(key)) {
-      throw new Error(`Duplicate coordinate detected: (${x},${y})`);
+    if (
+      !Number.isSafeInteger(x) ||
+      !Number.isSafeInteger(y) ||
+      x < 0 ||
+      y < 0
+    ) {
+      throw new Error(
+        `Coordinates must be non-negative integers: (${x}, ${y})`,
+      );
     }
-    seenCoordinates.add(key);
+
+    if (!isSingleCharacter(char)) {
+      throw new Error(
+        `Invalid character at (${x}, ${y})`,
+      );
+    }
+
+    let row = rows.get(y);
+
+    if (!row) {
+      row = new Map<number, string>();
+      rows.set(y, row);
+    }
+
+    if (row.has(x)) {
+      throw new Error(
+        `Duplicate coordinate: (${x}, ${y})`,
+      );
+    }
+
+    row.set(x, char);
 
     if (x > maxX) maxX = x;
     if (y > maxY) maxY = y;
-    const row = rows.get(y);
-    if (row) {
-      row.set(x, char);
-    } else {
-      rows.set(y, new Map([[x, char]]));
-    }
   }
 
+  const width = maxX + 1;
   const lines: string[] = [];
-  for (let y = maxY; y >= 0n; y -= 1n) {
+
+  for (let y = maxY; y >= 0; y--) {
     const row = rows.get(y);
-    const chars: string[] = [];
-    for (let x = 0n; x <= maxX; x += 1n) {
-      chars.push(row?.get(x) ?? " ");
+
+    if (!row) {
+      lines.push(" ".repeat(width));
+      continue;
     }
+
+    const chars = Array<string>(width).fill(" ");
+
+    for (const [x, char] of row) {
+      chars[x] = char;
+    }
+
     lines.push(chars.join(""));
-    if (y === 0n) break;
   }
+
   return lines.join("\n");
 }
 
-// Run directly: node secretMessage.ts [url]
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  printSecretMessage(process.argv[2] ?? DEFAULT_URL).catch((err) => {
-    console.error(err instanceof Error ? err.message : err);
-    process.exit(1);
-  });
+/**
+ * CLI entry point.
+ */
+const isMain =
+  process.argv[1] !== undefined &&
+  import.meta.url === pathToFileURL(process.argv[1]).href;
+
+if (isMain) {
+  printSecretMessage(process.argv[2] ?? DEFAULT_URL)
+    .catch((error: unknown) => {
+      if (error instanceof Error) {
+        // Include the underlying reason (e.g. DNS failure, timeout).
+        const cause =
+          error.cause instanceof Error ? `: ${error.cause.message}` : "";
+        console.error(error.message + cause);
+      } else {
+        console.error(error);
+      }
+      process.exitCode = 1;
+    });
 }
