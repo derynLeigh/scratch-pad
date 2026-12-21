@@ -65,7 +65,14 @@ export function parseCells(html: string): Cell[] {
   return data.map((row) => {
     const x = Number(row[xCol]);
     const y = Number(row[yCol]);
-    if (!Number.isInteger(x) || !Number.isInteger(y) || x < 0 || y < 0) {
+    if (
+      !row[xCol] ||
+      !row[yCol] ||
+      !Number.isInteger(x) ||
+      !Number.isInteger(y) ||
+      x < 0 ||
+      y < 0
+    ) {
       throw new Error(`Invalid coordinates in row: ${JSON.stringify(row)}`);
     }
     return { x, y, char: row[charCol] ?? " " };
