@@ -13,8 +13,8 @@
 import { pathToFileURL } from "node:url";
 
 interface Cell {
-  x: number;
-  y: number;
+  x: bigint;
+  y: bigint;
   char: string;
 }
 
@@ -63,20 +63,20 @@ export function parseCells(html: string): Cell[] {
   const charCol = col("character");
 
   return data.map((row) => {
-    const x = Number(row[xCol]);
-    const y = Number(row[yCol]);
-    if (
-      !row[xCol] ||
-      !row[yCol] ||
-      !Number.isInteger(x) ||
-      !Number.isInteger(y) ||
-      x < 0 ||
-      y < 0
-    ) {
+    if (!row[xCol] || !row[yCol]) {
       throw new Error(`Invalid coordinates in row: ${JSON.stringify(row)}`);
     }
+    const x = parseCoordinate(row[xCol], row);
+    const y = parseCoordinate(row[yCol], row);
     return { x, y, char: row[charCol] || " " };
   });
+}
+
+function parseCoordinate(raw: string, row: string[]): bigint {
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`Invalid coordinates in row: ${JSON.stringify(row)}`);
+  }
+  return BigInt(raw);
 }
 
 /** Strips HTML tags, decodes entities and trims whitespace. */
@@ -113,34 +113,38 @@ function decodeEntities(text: string): string {
 export function render(cells: Cell[]): string {
   if (cells.length === 0) return "";
 
-  // A loop rather than Math.max(...arr), which overflows the stack on very
-  // large inputs.
-  let maxX = 0;
-  let maxY = 0;
-  for (const { x, y } of cells) {
-    if (x > maxX) maxX = x;
-    if (y > maxY) maxY = y;
-  }
-
-  // Each cell holds a string, not a UTF-16 code unit, so characters outside
-  // the BMP are never split.
-  const grid: string[][] = Array.from({ length: maxY + 1 }, () =>
-    Array<string>(maxX + 1).fill(" "),
-  );
+  let maxX = 0n;
+  let maxY = 0n;
+  const rows = new Map<bigint, Map<bigint, string>>();
   const seenCoordinates = new Set<string>();
+
   for (const { x, y, char } of cells) {
     const key = `${x},${y}`;
     if (!seenCoordinates.add(key)) {
       throw new Error(`Duplicate coordinate detected: (${x},${y})`);
     }
-    grid[y][x] = char;
+
+    if (x > maxX) maxX = x;
+    if (y > maxY) maxY = y;
+    const row = rows.get(y);
+    if (row) {
+      row.set(x, char);
+    } else {
+      rows.set(y, new Map([[x, char]]));
+    }
   }
 
-  // y increases upwards, so the top line of output is the highest y.
-  return grid
-    .reverse()
-    .map((row) => row.join(""))
-    .join("\n");
+  const lines: string[] = [];
+  for (let y = maxY; y >= 0n; y -= 1n) {
+    const row = rows.get(y);
+    const chars: string[] = [];
+    for (let x = 0n; x <= maxX; x += 1n) {
+      chars.push(row?.get(x) ?? " ");
+    }
+    lines.push(chars.join(""));
+    if (y === 0n) break;
+  }
+  return lines.join("\n");
 }
 
 // Run directly: node secretMessage.ts [url]
