@@ -75,7 +75,7 @@ export function parseCells(html: string): Cell[] {
     ) {
       throw new Error(`Invalid coordinates in row: ${JSON.stringify(row)}`);
     }
-    return { x, y, char: row[charCol] ?? " " };
+    return { x, y, char: row[charCol] || " " };
   });
 }
 
