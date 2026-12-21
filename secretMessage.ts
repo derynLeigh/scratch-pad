@@ -120,9 +120,10 @@ export function render(cells: Cell[]): string {
 
   for (const { x, y, char } of cells) {
     const key = `${x},${y}`;
-    if (!seenCoordinates.add(key)) {
+    if (seenCoordinates.has(key)) {
       throw new Error(`Duplicate coordinate detected: (${x},${y})`);
     }
+    seenCoordinates.add(key);
 
     if (x > maxX) maxX = x;
     if (y > maxY) maxY = y;
