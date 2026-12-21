@@ -109,12 +109,24 @@ function decodeEntities(text: string): string {
 }
 
 /**
- * Extract text from a table cell: strip tags (including <br>, which must
- * never put a line break into the grid), decode entities and trim
- * surrounding whitespace.
+ * Extract text from a table cell: strip tags, decode entities and trim
+ * surrounding spaces.
+ *
+ * Line breaks in the content (<br>, &#10;, &#13;) are kept rather than
+ * stripped or trimmed, so that parseCells rejects the cell instead of
+ * silently accepting a different character. Literal newlines in the HTML
+ * source are insignificant whitespace and become spaces first.
  */
 function cleanCellText(html: string): string {
-  return decodeEntities(html.replace(/<[^>]*>/g, "")).trim();
+  const text = decodeEntities(
+    html
+      .replace(/[\r\n]+/g, " ")
+      .replace(/<br\b[^>]*>/gi, "\n")
+      .replace(/<[^>]*>/g, ""),
+  );
+
+  // Trim whitespace other than line breaks.
+  return text.replace(/^[^\S\r\n]+|[^\S\r\n]+$/g, "");
 }
 
 /**
